@@ -145,39 +145,21 @@ export function buildVisibleCmdScript(command: string): string {
   )
 
   // Step 2: Write the command to a temp file instead of a here-string.
-  //
-  // WHY TEMP FILE:
-  //   PowerShell here-strings (@'...'@) crash if the content contains
-  //   a newline immediately followed by '@ — which generated Python scripts
-  //   trigger because they have many single-quoted string literals.
-  //   Out-File writes the raw string to disk with no quoting at all,
-  //   so no special characters can break the PowerShell syntax.
-  //
-  // The temp file path uses a timestamp to avoid collisions between
-  // concurrent NEXUS tasks. It is deleted after use to stay clean.
-
   const reviewPause = 400 + Math.floor(Math.random() * 200)
 
-  // Escape the command for use inside a PowerShell double-quoted string
-  // (only needed for the Out-File line — backslashes and double-quotes).
-  // Single quotes do NOT need escaping inside double-quoted PS strings.
-  const escapedForPs = fixedCommand
-    .replace(/\\/g, '\\\\')   // backslash → double backslash
-    .replace(/"/g, '\\"')     // double-quote → escaped double-quote
-
+  // Use a base64 encoded string to completely bypass any quoting or backslash issues
+  // in PowerShell and cmd.
+  const b64 = Buffer.from(fixedCommand, 'utf8').toString('base64')
   const tmpFile = `$env:TEMP\\nexus_cmd_${Date.now()}.txt`
 
   const lines = [
-    // Write command to temp file — safe for ALL special characters
-    `"${escapedForPs}" | Out-File -FilePath "${tmpFile}" -Encoding utf8 -NoNewline`,
-    // Read it back and put in clipboard
-    `Set-Clipboard -Value (Get-Content -Path "${tmpFile}" -Raw)`,
-    // Clean up temp file immediately
+    // Write command from base64 safely into clipboard
+    `[System.IO.File]::WriteAllBytes("${tmpFile}", [System.Convert]::FromBase64String("${b64}"))`,
+    `Set-Clipboard -Value (Get-Content -Path "${tmpFile}" -Raw -Encoding utf8)`,
     `Remove-Item -Path "${tmpFile}" -Force -ErrorAction SilentlyContinue`,
     // Open CMD visibly
     `$wsh = New-Object -ComObject WScript.Shell`,
     `$proc = Start-Process cmd.exe -WindowStyle Normal -PassThru`,
-    // Wait for CMD to fully open before sending keys
     `Start-Sleep -Milliseconds 2000`,
     `$wsh.AppActivate($proc.Id)`,
     `Start-Sleep -Milliseconds 600`,
