@@ -46,6 +46,8 @@ export type Capability =
   // Files
   | 'create_file'
   | 'create_folder'
+  | 'create_excel'
+  | 'excel_write'
   | 'download_file'
 
   // Utility
@@ -62,6 +64,7 @@ export interface StepParameters {
 
   // browser_click / browser_fill / browser_wait_for_element
   selector?: string;
+  element_index?: number;
   value?: string;
   seconds?: number;
 
@@ -79,10 +82,17 @@ export interface StepParameters {
   element_name?: string;
   text?: string;
 
-  // create_file / create_folder / download_file
+  // create_file / create_folder / create_excel / download_file
   path?: string;
+  file_path?: string;
   destination?: string;
   content?: string;
+
+  // create_excel / excel_write
+  headers?: string[];
+  columns?: string[];
+  rows?: string[][];
+  sheet_name?: string;
 
   // run_shell_command
   command?: string;
