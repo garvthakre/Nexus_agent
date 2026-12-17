@@ -15,6 +15,9 @@ import { markUrlBlocked, getBlockedUrls, isUrlBlocked } from '../executor/blocke
 import { logStep, saveSession } from './sessionService';
 import { createTraceRecord, appendTraceStep } from './traceService';
 import { dispatchWebhook } from './webhookService';
+import { getExecutionContext, resetExecutionContext, VariableResolutionError } from '../executor/executionContext';
+import { LoopBreaker } from '../executor/loopBreaker';
+import { reactExecutionLoop } from '../executor/reactLoop';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -22,23 +25,18 @@ const MAX_RETRIES = 2;
 
 // ─── Main Execution Loop ─────────────────────────────────────────────────────
 
-/**
- * PATCH for server.ts — executeAllSteps function
- * 
- * Replace the existing executeAllSteps function in server/src/server.ts
- * with this version. Three changes marked with ── NEW ──
- *
- *  
- */
-
 export async function executeAllSteps(sessionId: string, session: Session): Promise<void> {
   const broadcast = (message: WsMessage): void => broadcastToUser(message, session.userId);
   const { plan } = session;
   const summary = plan.summary ?? plan.intent ?? 'Execution plan';
   const intent = plan.intent ?? 'untitled task';
-  const results: StepExecutionResult[] = [];
-  let totalFailed = 0;
   const startTime = Date.now();
+
+  // Reset execution context state for clean session isolation
+  resetExecutionContext();
+  const context = getExecutionContext();
+  const loopBreaker = new LoopBreaker();
+
   const traceId = await createTraceRecord({
     userId: session.userId,
     sessionId,
@@ -57,215 +55,229 @@ export async function executeAllSteps(sessionId: string, session: Session): Prom
 
   await dispatchWebhook('execution.started', { sessionId, traceId, summary, stepCount: plan.steps.length }, session.userId);
 
-  for (let i = 0; i < plan.steps.length; i++) {
-    if (session.stopped) break;
+  let results: StepExecutionResult[] = [];
+  let totalFailed = 0;
 
-    const step = plan.steps[i];
-    session.currentStep = i + 1;
-    await saveSession(session);
+  // Check if ReAct execution mode is enabled (default: true)
+  const useReAct = process.env.NEXUS_REACT_LOOP !== 'false';
 
-    broadcast({ type: 'step_start', sessionId, stepNumber: step.step_number, step });
+  if (useReAct) {
+    console.log(`[ExecutionService] Running Dynamic ReAct Observation-Action Loop`);
+    const reactOutcome = await reactExecutionLoop(summary, session, context, broadcast, loopBreaker);
+    results = reactOutcome.results;
+    totalFailed = reactOutcome.totalFailed;
+  } else {
+    console.log(`[ExecutionService] Running Standard Sequential Execution Loop with ExecutionContext`);
+    // Fallback sequential execution with strict variable resolution & LoopBreaker
+    for (let i = 0; i < plan.steps.length; i++) {
+      if (session.stopped) break;
 
-    if (step.safety_risk === 'high') {
-      broadcast({
-        type:       'safety_check',
-        sessionId,
-        stepNumber: step.step_number,
-        message:    `High-risk step: ${step.description}`,
-      });
-      await sleep(1000);
-    }
+      const rawStep = plan.steps[i];
+      session.currentStep = i + 1;
+      await saveSession(session);
 
-    // ── NEW: Skip immediately if this step targets a known blocked URL ───────
-    if (step.capability === 'browser_open' && step.parameters?.url) {
-      const resolvedUrl = step.parameters.url.replace(/\{\{([^}]+)\}\}/g, (match, key) => {
-        // We can't resolve templates here, but we can check the raw URL
-        return match;
-      });
-      // Only check non-template URLs
-      if (!resolvedUrl.includes('{{')) {
-        if (isUrlBlocked(resolvedUrl)) {
-          console.log(`[Server] Skipping known bot-blocked URL: ${resolvedUrl}`);
+      // Strict variable resolution before starting step
+      let step: PlanStep;
+      try {
+        step = {
+          ...rawStep,
+          parameters: { ...rawStep.parameters },
+        };
+        for (const [k, v] of Object.entries(step.parameters)) {
+          if (typeof v === 'string' && v.includes('{{')) {
+            (step.parameters as any)[k] = context.resolve(v);
+          }
+        }
+      } catch (resErr) {
+        if (resErr instanceof VariableResolutionError) {
+          const errMessage = `Variable resolution failed: ${resErr.message}`;
+          broadcast({ type: 'step_error', sessionId, stepNumber: rawStep.step_number, error: errMessage });
+          results.push({ stepNumber: rawStep.step_number, success: false, error: errMessage });
+          totalFailed++;
+          continue;
+        }
+        throw resErr;
+      }
+
+      broadcast({ type: 'step_start', sessionId, stepNumber: step.step_number, step });
+
+      if (step.safety_risk === 'high') {
+        broadcast({
+          type:       'safety_check',
+          sessionId,
+          stepNumber: step.step_number,
+          message:    `High-risk step: ${step.description}`,
+        });
+        await sleep(1000);
+      }
+
+      if (step.capability === 'browser_open' && step.parameters?.url) {
+        const checkUrl = step.parameters.url;
+        if (isUrlBlocked(checkUrl)) {
+          console.log(`[Server] Skipping known bot-blocked URL: ${checkUrl}`);
           broadcast({
             type: 'safety_check',
             sessionId,
             stepNumber: step.step_number,
-            message: `Skipping bot-blocked URL: ${resolvedUrl}`,
+            message: `Skipping bot-blocked URL: ${checkUrl}`,
           });
           results.push({
             stepNumber: step.step_number,
             success: false,
-            error: `Skipped — URL is bot-blocked this session: ${resolvedUrl}`,
+            error: `Skipped — URL is bot-blocked this session: ${checkUrl}`,
           });
           totalFailed++;
           continue;
         }
       }
-    }
 
-    let lastError = '';
-    let succeeded = false;
+      let lastError = '';
+      let succeeded = false;
 
-    // ── Retry loop ────────────────────────────────────────────────────────
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      if (session.stopped) break;
+      for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+        if (session.stopped) break;
 
-      if (attempt > 0) {
-        const fixApplied = await tryAutoFixBeforeRetry(step, lastError, broadcast);
+        if (attempt > 0) {
+          const fixApplied = await tryAutoFixBeforeRetry(step, lastError, broadcast);
 
-        if (fixApplied) {
-          broadcast({
-            type: 'planning',
-            message: `✓ Auto-fix applied (attempt ${attempt + 1}): ${fixApplied}`,
-          });
-        } else {
-          broadcast({
-            type: 'safety_check',
-            sessionId,
-            stepNumber: step.step_number,
-            message: `Retrying step ${step.step_number} (attempt ${attempt + 1}/${MAX_RETRIES + 1}) — no auto-fix found...`,
-          });
-        }
-
-        // ── NEW: Don't retry bot-blocked steps — fail fast ───────────────
-        if (
-          lastError.toLowerCase().includes('bot detection') ||
-          lastError.toLowerCase().includes('bot_detection') ||
-          lastError.toLowerCase().includes('just a moment')
-        ) {
-          console.log(`[Server] Bot detection confirmed on attempt ${attempt + 1} — not retrying further`);
-          break;
-        }
-
-        await sleep(1500 * attempt);
-      }
-
-      const stepStartTime = Date.now();
-
-      try {
-        const result   = await executeStep(step, session.userId);
-        const duration = Date.now() - stepStartTime;
-
-        results.push({ stepNumber: step.step_number, success: true, result, duration });
-        await logStep(sessionId, step.step_number, { status: 'completed', result, durationMs: duration });
-        broadcast({ type: 'step_complete', sessionId, stepNumber: step.step_number, result, duration });
-        succeeded = true;
-        break;
-      } catch (err: unknown) {
-        lastError = (err as Error).message;
-        console.warn(`[Executor] Step ${step.step_number} attempt ${attempt + 1} failed:`, lastError);
-
-        // ── NEW: Register bot-blocked URL immediately on first detection ──
-        if (
-          lastError.toLowerCase().includes('bot detection') ||
-          lastError.toLowerCase().includes('bot_detection')
-        ) {
-          // Extract the blocked URL from the error message
-          const urlMatch = lastError.match(/Bot detection active on (https?:\/\/[^\s]+)/);
-          const blockedUrl = urlMatch ? urlMatch[1] : (step.parameters?.url ?? '');
-          if (blockedUrl) {
-            markUrlBlocked(blockedUrl);
+          if (fixApplied) {
+            broadcast({
+              type: 'planning',
+              message: `✓ Auto-fix applied (attempt ${attempt + 1}): ${fixApplied}`,
+            });
+          } else {
             broadcast({
               type: 'safety_check',
               sessionId,
               stepNumber: step.step_number,
-              message: `Bot-blocked URL registered: ${new URL(blockedUrl).hostname} — will skip in future steps`,
+              message: `Retrying step ${step.step_number} (attempt ${attempt + 1}/${MAX_RETRIES + 1}) — no auto-fix found...`,
             });
           }
-          // Don't waste retries on a blocked URL — break immediately
+
+          if (
+            lastError.toLowerCase().includes('bot detection') ||
+            lastError.toLowerCase().includes('bot_detection') ||
+            lastError.toLowerCase().includes('just a moment')
+          ) {
+            console.log(`[Server] Bot detection confirmed on attempt ${attempt + 1} — not retrying further`);
+            break;
+          }
+
+          await sleep(1500 * attempt);
+        }
+
+        const stepStartTime = Date.now();
+
+        try {
+          const result = await executeStep(step, session.userId);
+          const duration = Date.now() - stepStartTime;
+
+          results.push({ stepNumber: step.step_number, success: true, result, duration });
+          await logStep(sessionId, step.step_number, { status: 'completed', result, durationMs: duration });
+          broadcast({ type: 'step_complete', sessionId, stepNumber: step.step_number, result, duration });
+          succeeded = true;
+          loopBreaker.recordSuccess();
+          break;
+        } catch (err: unknown) {
+          lastError = (err as Error).message;
+          console.warn(`[Executor] Step ${step.step_number} attempt ${attempt + 1} failed:`, lastError);
+
+          if (
+            lastError.toLowerCase().includes('bot detection') ||
+            lastError.toLowerCase().includes('bot_detection')
+          ) {
+            const urlMatch = lastError.match(/Bot detection active on (https?:\/\/[^\s]+)/);
+            const blockedUrl = urlMatch ? urlMatch[1] : (step.parameters?.url ?? '');
+            if (blockedUrl) {
+              markUrlBlocked(blockedUrl);
+              broadcast({
+                type: 'safety_check',
+                sessionId,
+                stepNumber: step.step_number,
+                message: `Bot-blocked URL registered: ${new URL(blockedUrl).hostname} — will skip in future steps`,
+              });
+            }
+            break;
+          }
+        }
+      }
+
+      if (!succeeded) {
+        broadcast({ type: 'step_error', sessionId, stepNumber: step.step_number, error: lastError });
+        results.push({ stepNumber: step.step_number, success: false, error: lastError });
+        await logStep(sessionId, step.step_number, { status: 'failed', error: lastError });
+        totalFailed++;
+
+        const loopAction = loopBreaker.recordError(lastError);
+        if (loopAction === 'abort') {
+          console.warn('[ExecutionService] LoopBreaker triggered abort — stopping execution');
           break;
         }
-      }
-    }
 
-    if (!succeeded) {
-      broadcast({ type: 'step_error', sessionId, stepNumber: step.step_number, error: lastError });
-      results.push({ stepNumber: step.step_number, success: false, error: lastError });
-      await logStep(sessionId, step.step_number, { status: 'failed', error: lastError });
-      totalFailed++;
+        const isLastStep = i >= plan.steps.length - 1;
 
-      // ── Mid-execution replanning ──────────────────────────────────────
-      const isLastStep = i >= plan.steps.length - 1;
+        if (!isLastStep) {
+          const livePage = getLivePage();
 
-      if (!isLastStep) {
-        const livePage = getLivePage();
+          if (livePage) {
+            try {
+              const pageUrl = livePage.url();
+              const pageTitle = await livePage.title().catch(() => '');
 
-        if (livePage) {
-          try {
-            const pageUrl   = livePage.url();
-            const pageTitle = await livePage.title().catch(() => '');
-
-            const completedSteps = plan.steps.slice(0, i).map((s) => ({
-              description: s.description,
-              capability:  s.capability,
-            }));
-
-            const remainingGoal = plan.steps
-              .slice(i + 1)
-              .map((s) => s.description)
-              .join('; ');
-
-            broadcast({
-              type:    'planning',
-              message: `Step ${step.step_number} failed — re-planning from current page...`,
-            });
-
-            console.log(
-              `[Server] Attempting mid-execution replan after step ${step.step_number} failed.`
-            );
-
-            // ── NEW: Pass blocked URLs into the replanner ─────────────────
-            const currentBlockedUrls = getBlockedUrls();
-
-            if (currentBlockedUrls.length > 0) {
-              console.log(`[Server] Passing ${currentBlockedUrls.length} blocked URL(s) to replanner: ${currentBlockedUrls.join(', ')}`);
-            }
-
-            const newPlan = await replanFromStep(
-              summary,
-              completedSteps,
-              step,
-              lastError,
-              pageUrl,
-              pageTitle,
-              remainingGoal,
-              currentBlockedUrls,  // ← NEW: pass blocked URLs
-              session.userId,
-            );
-
-            if (newPlan && newPlan.steps.length > 0) {
-              const numberedNewSteps = newPlan.steps.map((s, idx) => ({
-                ...s,
-                step_number: step.step_number + idx + 1,
+              const completedSteps = plan.steps.slice(0, i).map((s) => ({
+                description: s.description,
+                capability:  s.capability,
               }));
 
-              plan.steps.splice(i + 1, plan.steps.length - (i + 1), ...numberedNewSteps);
+              const remainingGoal = plan.steps
+                .slice(i + 1)
+                .map((s) => s.description)
+                .join('; ');
 
-              broadcast({ type: 'plan_ready', sessionId, plan });
               broadcast({
-                type:    'planning',
-                message: `Re-planned: ${newPlan.steps.length} new step${newPlan.steps.length !== 1 ? 's' : ''} generated`,
+                type: 'planning',
+                message: `Step ${step.step_number} failed — re-planning from current page...`,
               });
 
-              console.log(
-                `[Server] Re-plan successful — inserted ${newPlan.steps.length} new steps. ` +
-                `Execution continues.`
+              const currentBlockedUrls = getBlockedUrls();
+
+              const newPlan = await replanFromStep(
+                summary,
+                completedSteps,
+                step,
+                lastError,
+                pageUrl,
+                pageTitle,
+                remainingGoal,
+                currentBlockedUrls,
+                session.userId,
               );
-            } else {
-              console.warn('[Server] Re-plan returned no steps — continuing with original remaining steps');
+
+              if (newPlan && newPlan.steps.length > 0) {
+                const numberedNewSteps = newPlan.steps.map((s, idx) => ({
+                  ...s,
+                  step_number: step.step_number + idx + 1,
+                }));
+
+                plan.steps.splice(i + 1, plan.steps.length - (i + 1), ...numberedNewSteps);
+
+                broadcast({ type: 'plan_ready', sessionId, plan });
+                broadcast({
+                  type: 'planning',
+                  message: `Re-planned: ${newPlan.steps.length} new step${newPlan.steps.length !== 1 ? 's' : ''} generated`,
+                });
+              }
+            } catch (replanErr) {
+              console.warn('[Server] Re-planning threw an error:', (replanErr as Error).message);
             }
-          } catch (replanErr) {
-            console.warn('[Server] Re-planning threw an error:', (replanErr as Error).message);
           }
-        } else {
-          console.warn('[Server] getLivePage() returned null — cannot replan (no live browser context)');
         }
+
+        await sleep(500);
       }
 
-      await sleep(500);
+      await sleep(300);
     }
-
-    await sleep(300);
   }
 
   if (!session.stopped) {
