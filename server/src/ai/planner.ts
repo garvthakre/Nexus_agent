@@ -117,22 +117,24 @@ WRONG — never do this:
 EXCEL / XLSX RULES — CRITICAL
 ═══════════════════════════════════════════════
 
-⚠ NEVER use create_file to create .xlsx files — Excel format requires openpyxl, not plain text.
-⚠ NEVER use app_type to type into Excel — Excel window detection is unreliable.
-⚠ NEVER use run_shell_command "excel <path>" — Excel CLI is not a standard command.
+⚠ NEVER use create_file to create .xlsx files or Python make_excel.py scripts.
+⚠ NEVER use run_shell_command with Python/openpyxl for Excel files — Python may not be installed or may fail on quotes/newlines.
+⚠ NEVER use app_type to type into Excel.
 
-ALWAYS create Excel files using a Python script via run_shell_command:
+ALWAYS create Excel files using the built-in create_excel capability directly:
+  create_excel {
+    path: "Desktop/Results.xlsx",
+    sheet_name: "Results",
+    headers: ["#", "Title", "URL", "Summary"],
+    rows: [
+      ["1", "{{article1_title}}", "{{article1_url}}", "{{article1_summary}}"],
+      ["2", "{{article2_title}}", "{{article2_url}}", "{{article2_summary}}"],
+      ["3", "{{article3_title}}", "{{article3_url}}", "{{article3_summary}}"]
+    ]
+  }
+create_excel builds a valid .xlsx workbook deterministically with zero external dependencies AND automatically opens it on Desktop.
 
-CORRECT pattern for "create an Excel sheet with search results":
-  Step 1: browser_open search URL
-  Step 2: browser_extract_results + browser_read_page for each article
-  Step N: run_shell_command with a self-contained Python script that:
-    - Installs openpyxl if missing
-    - Creates the workbook with REAL data populated into cells
-    - Saves to ~/Desktop/<filename>.xlsx
-    - Opens the file with: os.startfile(path)  [Windows] or subprocess.run(['open', path])  [Mac]
-
-BEST PATTERN for search + Excel tasks — FOLLOW THIS EXACTLY:
+BEST PATTERN for search + Excel tasks — FOLLOW THIS EXACTLY (9 steps):
   1. browser_open news/search URL (encode query in URL, no fill step)
   2. browser_extract_results { variable_name: "results", count: 5 }
   3. browser_open {{results_0_url}}
@@ -141,52 +143,11 @@ BEST PATTERN for search + Excel tasks — FOLLOW THIS EXACTLY:
   6. browser_read_page { variable_name: "article2", topic: "<topic>" }
   7. browser_open {{results_2_url}}
   8. browser_read_page { variable_name: "article3", topic: "<topic>" }
-  9. create_file { path: "Desktop/make_excel.py", content: "<FULL PYTHON SCRIPT — see template below>" }
- 10. run_shell_command { command: "python ~/Desktop/make_excel.py" }
+  9. create_excel { path: "Desktop/Results.xlsx", sheet_name: "Results", headers: ["#", "Title", "URL", "Summary"], rows: [["1", "{{article1_title}}", "{{article1_url}}", "{{article1_summary}}"], ["2", "{{article2_title}}", "{{article2_url}}", "{{article2_summary}}"], ["3", "{{article3_title}}", "{{article3_url}}", "{{article3_summary}}"]] }
 
-⚠ CRITICAL — {{variable}} templates ARE supported inside create_file content.
-   Use them to inject real article data into the Python script as string variables.
-   NEVER write placeholder text like 'Article Title 1' or 'Summary of article 1...'
-   ALWAYS use {{article1}}, {{article2}}, {{article3}} so real content is injected.
-
-TEMPLATE for the Python script (step 9) — use create_file with this content:
-
-import subprocess, sys, os
-try:
-    import openpyxl
-except ImportError:
-    subprocess.check_call([sys.executable,'-m','pip','install','openpyxl','--quiet'])
-    import openpyxl
-from openpyxl.styles import Font, PatternFill, Alignment
-wb = openpyxl.Workbook()
-ws = wb.active
-ws.title = 'Results'
-headers = ['#', 'Title & URL', 'Summary']
-ws.append(headers)
-for cell in ws[1]:
-    cell.font = Font(bold=True, color='FFFFFF')
-    cell.fill = PatternFill('solid', fgColor='1F4E79')
-articles = [
-    (1, '{{results_0_title}}', '{{article1}}'),
-    (2, '{{results_1_title}}', '{{article2}}'),
-    (3, '{{results_2_title}}', '{{article3}}'),
-]
-for num, title, summary in articles:
-    ws.append([num, title, summary])
-for row in ws.iter_rows(min_row=2):
-    for cell in row:
-        cell.alignment = Alignment(wrap_text=True, vertical='top')
-ws.column_dimensions['A'].width = 5
-ws.column_dimensions['B'].width = 50
-ws.column_dimensions['C'].width = 80
-ws.row_dimensions[1].height = 20
-path = os.path.expanduser('~/Desktop/Results.xlsx')
-wb.save(path)
-if sys.platform == 'win32':
-    os.startfile(path)
-elif sys.platform == 'darwin':
-    subprocess.run(['open', path])
-print('Saved:', path)
+⚠ CRITICAL — {{variable}} templates ARE automatically resolved inside create_excel headers and rows.
+   NEVER write placeholder text like 'Article Title 1' or 'Summary of article 1...'.
+   ALWAYS use {{article1_title}}, {{article1_url}}, {{article1_summary}} (or {{results_0_title}}).
 
 ═══════════════════════════════════════════════
 LINKEDIN JOBS EXCEL PATTERN — CRITICAL
@@ -202,10 +163,7 @@ Use this EXACT pattern for ALL LinkedIn job search tasks:
   6. browser_read_page { variable_name: "job2", topic: "<role>" }
   7. browser_open {{jobs_2_url}}
   8. browser_read_page { variable_name: "job3", topic: "<role>" }
-  9. create_file { path: "Desktop/make_excel.py", content: "..." }
- 10. run_shell_command { command: "python ~/Desktop/make_excel.py" }
-
-In the Python script use: {{jobs_0_title}}, {{job1}}, {{jobs_1_title}}, {{job2}} etc
+  9. create_excel { path: "Desktop/LinkedInJobs.xlsx", sheet_name: "Jobs", headers: ["#", "Job Title", "URL", "Details"], rows: [["1", "{{job1_title}}", "{{job1_url}}", "{{job1_summary}}"], ["2", "{{job2_title}}", "{{job2_url}}", "{{job2_summary}}"], ["3", "{{job3_title}}", "{{job3_url}}", "{{job3_summary}}"]] }
 
 ⚠ CRITICAL LinkedIn rules:
   - NEVER add browser_wait_for_element for LinkedIn — skip directly to browser_extract_results
@@ -312,8 +270,10 @@ CORRECT — always one file:
 
 ⚠ create_file content MUST be the COMPLETE working code — never placeholders like
   "<!-- HTML code here -->" or "// JS code here" or "/* CSS here */".
-  Write every line of real, working code. The file must work when opened.
-  Minimum expected size: 500+ characters for any UI component.
+  minimum expected size: 1500+ characters for landing pages / rich UIs (use modern typography, gradients, responsive CSS, interactive JS).
+  Inside JSON "content", use single quotes (') for HTML attributes & JS strings and escape newlines as \\n so the JSON parses cleanly.
+  NEVER use source.unsplash.com (deprecated/broken) — use CSS gradients, inline SVGs, or https://picsum.photos/800/400.
+  On Windows, ALWAYS open local HTML files with: run_shell_command { command: "start ~/Desktop/file.html" } (never "open").
   
 ═══════════════════════════════════════════════
 PATH RULES
@@ -323,7 +283,7 @@ PATH RULES
 - run_shell_command: use ~ shorthand — "python ~/Desktop/script.py"
 - Word documents: use create_file (.txt or .md) then run_shell_command "notepad"
   Do NOT use "word <path>" — not a valid CLI command
-- Excel documents: NEVER use create_file for .xlsx — use Python openpyxl script
+- Excel documents: NEVER use create_file for .xlsx — ALWAYS use create_excel capability directly
 - run_shell_command with "node" or "python": ALWAYS use ~/Desktop/<file> path
   NEVER use bare filenames like "node app.js" — always "node ~/Desktop/app.js"
 - Opening local HTML/CSS/JS files in browser:
@@ -347,13 +307,14 @@ browser_get_page_state (no params)
 run_shell_command      { command }
 create_file            { path, content }
 create_folder          { path }
+create_excel           { path, headers?, rows?, sheet_name?, content? }
 whatsapp_send        { contact, message }
 whatsapp_get_chats   { limit? }
 
 ⚠ CRITICAL — create_file RULES:
   - "content" MUST be the COMPLETE, WORKING file content — never empty, never a placeholder
   - Write the FULL code/text — every import, every function, the entire file
-  - NEVER use create_file for .xlsx — use Python openpyxl via run_shell_command instead
+  - NEVER use create_file for .xlsx — use create_excel capability directly instead
 download_file          { url, destination }
 open_application       { app_name }
 wait                   { seconds }
@@ -500,7 +461,7 @@ const MAX_USER_PROMPT_CHARS = 4_000;
 
 // ─── Dynamic prompt builder ───────────────────────────────────────────────────
 
-type PromptSection = 'routing' | 'search' | 'excel' | 'linkedin' | 'whatsapp' | 'browser';
+type PromptSection = 'routing' | 'search' | 'excel' | 'linkedin' | 'whatsapp' | 'html' | 'paths' | 'catalog' | 'browser';
 
 const PROMPT_SECTION_TITLES: Record<PromptSection, string> = {
   routing: 'APP ROUTING TABLE',
@@ -508,6 +469,9 @@ const PROMPT_SECTION_TITLES: Record<PromptSection, string> = {
   excel: 'EXCEL / XLSX RULES',
   linkedin: 'LINKEDIN JOBS EXCEL PATTERN',
   whatsapp: 'WHATSAPP RULES',
+  html: 'HTML / CSS / JS FILE RULES',
+  paths: 'PATH RULES',
+  catalog: 'CAPABILITY CATALOG',
   browser: 'EXTRACT-THEN-NAVIGATE PATTERN',
 };
 
@@ -517,14 +481,15 @@ Use browser_read_page for article, job, or product details. Prefer direct URLs a
 
 function detectPromptSections(userPrompt: string): PromptSection[] {
   const text = userPrompt.toLowerCase();
-  const sections: PromptSection[] = ['routing'];
+  const sections: PromptSection[] = ['routing', 'paths', 'catalog'];
 
   if (/(search|browse|website|web page|chrome|edge|firefox|youtube|spotify|gmail|reddit|github|news)/.test(text)) {
     sections.push('search', 'browser');
   }
-  if (text.includes('excel') || text.includes('.xlsx') || text.includes('.xls')) sections.push('excel');
+  if (text.includes('excel') || text.includes('.xlsx') || text.includes('.xls') || text.includes('spreadsheet')) sections.push('excel');
   if (text.includes('linkedin') || text.includes('job search') || text.includes('jobs')) sections.push('linkedin');
   if (text.includes('whatsapp')) sections.push('whatsapp');
+  if (/(html|css|landing page|portfolio|webpage|website|page|dashboard|calculator|frontend|ui)/.test(text)) sections.push('html');
 
   return [...new Set(sections)];
 }
@@ -536,7 +501,14 @@ function getPromptSection(section: PromptSection): string {
   const start = STATIC_SYSTEM_PROMPT.indexOf(title);
   if (start < 0) return '';
 
-  const nextStarts = [...Object.values(PROMPT_SECTION_TITLES), 'OUTPUT SCHEMA']
+  const boundaryTitles = [
+    ...Object.values(PROMPT_SECTION_TITLES),
+    'YOUTUBE SELECTORS',
+    'WHATSAPP WEB SELECTORS',
+    'SPA LOADING RULES',
+    'OUTPUT SCHEMA',
+  ];
+  const nextStarts = boundaryTitles
     .map(nextTitle => STATIC_SYSTEM_PROMPT.indexOf(nextTitle, start + title.length))
     .filter(index => index >= 0);
   const end = nextStarts.length > 0 ? Math.min(...nextStarts) : STATIC_SYSTEM_PROMPT.length;
@@ -621,7 +593,7 @@ async function buildSystemPrompt(userPrompt: string): Promise<string> {
   }
 
   // Strip non-routing sections in order of least importance
-  const STRIP_ORDER: PromptSection[] = ['linkedin', 'whatsapp', 'excel', 'browser', 'search'];
+  const STRIP_ORDER: PromptSection[] = ['linkedin', 'whatsapp', 'html', 'excel', 'browser', 'search', 'paths'];
   for (const strip of STRIP_ORDER) {
     if (prompt.length <= SYSTEM_PROMPT_CHAR_BUDGET) break;
     if (detectedSections.includes(strip)) {
@@ -738,17 +710,52 @@ function extractJsonObjects(raw: string): string[] {
   return candidates;
 }
 
+function repairControlCharsInJsonStrings(jsonText: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < jsonText.length; i++) {
+    const ch = jsonText[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+        out += ch;
+      } else if (ch === '\\') {
+        escaped = true;
+        out += ch;
+      } else if (ch === '"') {
+        inString = false;
+        out += ch;
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') inString = true;
+      out += ch;
+    }
+  }
+  return out;
+}
+
 function validatePlan(raw: string): Plan {
   let lastError: unknown;
   for (const candidateText of extractJsonObjects(raw).reverse()) {
-    try {
-      const candidate = JSON.parse(candidateText) as Plan;
-      if (!Array.isArray(candidate.steps) || candidate.steps.length === 0) continue;
-      if (typeof candidate.intent !== 'string' || !candidate.intent.trim()) continue;
-      if (typeof candidate.summary !== 'string' || !candidate.summary.trim()) continue;
-      return validatePlanObject(candidate);
-    } catch (error) {
-      lastError = error;
+    for (const attempt of [candidateText, repairControlCharsInJsonStrings(candidateText)]) {
+      try {
+        const candidate = JSON.parse(attempt) as Plan;
+        if (!Array.isArray(candidate.steps) || candidate.steps.length === 0) continue;
+        if (typeof candidate.intent !== 'string' || !candidate.intent.trim()) continue;
+        if (typeof candidate.summary !== 'string' || !candidate.summary.trim()) continue;
+        return validatePlanObject(candidate);
+      } catch (error) {
+        lastError = error;
+      }
     }
   }
 
@@ -780,7 +787,7 @@ function validatePlanObject(plan: Plan): Plan {
     if (step.capability === 'create_file') {
       const p = step.parameters.path ?? '';
       if (p.endsWith('.xlsx') || p.endsWith('.xls')) {
-        console.warn(`[Planner] ⚠ Step ${i + 1}: create_file used for Excel file "${p}". This will create a corrupt file. Use Python openpyxl via run_shell_command instead.`);
+        console.warn(`[Planner] ⚠ Step ${i + 1}: create_file used for Excel file "${p}". Use create_excel instead.`);
       }
       const content = step.parameters.content;
       if (!content || String(content).trim() === '') {
@@ -884,16 +891,41 @@ async function callProvider(provider: string, userPrompt: string, systemPrompt: 
       apiKey,
       baseURL: 'https://api.groq.com/openai/v1',
     });
-    const response = await client.chat.completions.create({
-      model: process.env.GROQ_MODEL ?? 'llama-3.3-70b-versatile',
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user',   content: userPrompt },
-      ],
-      temperature: 0.1,
-      max_tokens: 4000,
-      response_format: { type: 'json_object' },
-    });
+    const model = process.env.GROQ_MODEL ?? 'llama-3.3-70b-versatile';
+    let response;
+    try {
+      response = await client.chat.completions.create({
+        model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user',   content: userPrompt },
+        ],
+        temperature: 0.1,
+        max_tokens: 6000,
+        response_format: { type: 'json_object' },
+      });
+    } catch (groqErr: unknown) {
+      const e = groqErr as { status?: number; code?: string; message?: string };
+      const isJsonModeError =
+        e.status === 400 ||
+        e.code === 'json_validate_failed' ||
+        (e.message ?? '').toLowerCase().includes('json');
+      if (!isJsonModeError) throw groqErr;
+
+      console.warn('[Planner] Groq JSON mode returned 400 — retrying without response_format...');
+      response = await client.chat.completions.create({
+        model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          {
+            role: 'user',
+            content: `${userPrompt}\n\nIMPORTANT: Output ONLY a valid raw JSON object starting with { and ending with }. Use single quotes (') inside HTML/JS content strings.`,
+          },
+        ],
+        temperature: 0.1,
+        max_tokens: 6000,
+      });
+    }
     const choice = response.choices[0];
     if (choice.finish_reason === 'length') {
       throw new Error('[GROQ] Response was truncated (hit max_tokens limit). The plan JSON is incomplete — increase max_tokens or shorten the prompt.');
