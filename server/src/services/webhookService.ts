@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { prisma } from '../db/prisma';
+import { prisma, sanitizeForPostgres } from '../db/prisma';
 import { UserWebhookConfig } from '../types';
 
 export type WebhookEventName = 'execution.started' | 'execution.completed' | 'execution.failed' | 'step.error';
@@ -20,14 +20,15 @@ export async function listWebhooksForUser(userId: string): Promise<UserWebhookCo
 }
 
 export async function registerWebhookForUser(userId: string, data: { name?: string; url: string; events: WebhookEventName[]; active?: boolean; headers?: Record<string, string> }): Promise<UserWebhookConfig> {
+  const safe = sanitizeForPostgres(data);
   const row = await prisma.$queryRawUnsafe<any>(`INSERT INTO "UserWebhook" ("id","userId","name","url","events","active","headers","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,NOW(),NOW()) RETURNING *`,
     randomUUID(),
     userId,
-    data.name ?? null,
-    data.url,
-    JSON.stringify(data.events ?? []),
-    data.active ?? true,
-    data.headers ? JSON.stringify(data.headers) : null,
+    safe.name ?? null,
+    safe.url,
+    JSON.stringify(safe.events ?? []),
+    safe.active ?? true,
+    safe.headers ? JSON.stringify(safe.headers) : null,
   );
 
   const record = row[0];
