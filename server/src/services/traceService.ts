@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { prisma } from '../db/prisma';
+import { prisma, sanitizeForPostgres } from '../db/prisma';
 import { TraceRecord, TraceStepRecord } from '../types';
 
 export async function listTracesForUser(userId: string): Promise<TraceRecord[]> {
@@ -82,21 +82,22 @@ export async function createTraceRecord(input: {
   metadata?: Record<string, unknown> | null;
 }): Promise<string> {
   const traceId = randomUUID();
+  const safe = sanitizeForPostgres(input);
   await prisma.$queryRawUnsafe<any>(`INSERT INTO "Trace" ("id","userId","sessionId","prompt","summary","status","provider","totalSteps","successfulSteps","failedSteps","totalTokens","llmLatencyMs","executionLatencyMs","metadata","createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),NOW())`,
     traceId,
-    input.userId,
-    input.sessionId ?? null,
-    input.prompt,
-    input.summary ?? null,
-    input.status,
-    input.provider ?? null,
-    input.totalSteps,
-    input.successfulSteps,
-    input.failedSteps,
-    input.totalTokens,
-    input.llmLatencyMs,
-    input.executionLatencyMs,
-    input.metadata ?? null,
+    safe.userId,
+    safe.sessionId ?? null,
+    safe.prompt,
+    safe.summary ?? null,
+    safe.status,
+    safe.provider ?? null,
+    safe.totalSteps,
+    safe.successfulSteps,
+    safe.failedSteps,
+    safe.totalTokens,
+    safe.llmLatencyMs,
+    safe.executionLatencyMs,
+    safe.metadata ?? null,
   );
   return traceId;
 }
@@ -114,18 +115,19 @@ export async function appendTraceStep(input: {
   executionLatencyMs?: number | null;
   tokenUsage?: number | null;
 }): Promise<void> {
+  const safe = sanitizeForPostgres(input);
   await prisma.$queryRawUnsafe<any>(`INSERT INTO "TraceStep" ("id","traceId","stepNumber","capability","description","status","error","result","screenshotPath","llmLatencyMs","executionLatencyMs","tokenUsage","startedAt","completedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW(),NOW())`,
     randomUUID(),
-    input.traceId,
-    input.stepNumber,
-    input.capability,
-    input.description,
-    input.status,
-    input.error ?? null,
-    input.result ?? null,
-    input.screenshotPath ?? null,
-    input.llmLatencyMs ?? null,
-    input.executionLatencyMs ?? null,
-    input.tokenUsage ?? null,
+    safe.traceId,
+    safe.stepNumber,
+    safe.capability,
+    safe.description,
+    safe.status,
+    safe.error ?? null,
+    safe.result ?? null,
+    safe.screenshotPath ?? null,
+    safe.llmLatencyMs ?? null,
+    safe.executionLatencyMs ?? null,
+    safe.tokenUsage ?? null,
   );
 }
