@@ -147,10 +147,10 @@ async function reviewWithGroq(plan: Plan, userId?: string): Promise<string> {
     model: process.env.GROQ_MODEL ?? 'llama-3.3-70b-versatile',
     messages: [
       { role: 'system', content: SYSTEM_PROMPT },
-      { role: 'user', content: `Review this execution plan:\n\n${JSON.stringify(plan, null, 2)}` },
+      { role: 'user', content: `Review this execution plan and output your analysis in JSON format:\n\n${JSON.stringify(plan, null, 2)}` },
     ],
     temperature: 0.1,
-    max_tokens: 600,
+    max_tokens: 1000,
     response_format: { type: 'json_object' },
   });
   return response.choices[0].message.content ?? '';
