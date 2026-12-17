@@ -13,6 +13,9 @@ import { smartFindAndAct } from './Browserengine';
 import { sendWhatsAppMessage, getWhatsAppChats , makeWhatsAppCall } from './whatsappClient';
 import { humanDelay, humanTypeIntoPage, buildVisibleCmdScript } from '../utils/humanTyping';
 import { getProviderKey } from '../ai/providerCredentials';
+import { getExecutionContext, VariableResolutionError } from './executionContext';
+import { waitForContentHydration } from './axTreeGrounding';
+import { createExcelFile, parseTableData } from './excelEngine';
 
 const execAsync = promisify(exec);
 
@@ -271,7 +274,7 @@ export async function executeStep(step: PlanStep, userId?: string): Promise<Step
     case 'run_shell_command':           return runShellCommand(parameters.command);
     case 'browser_open':                return browserOpen(parameters.url);
     case 'browser_fill':                return browserFill(parameters.selector, parameters.value, userId);
-    case 'browser_click':               return browserClick(parameters.selector, userId);
+    case 'browser_click':               return browserClick(parameters.selector, parameters.element_index, userId);
     case 'browser_read_page':           return browserReadPage(parameters.variable_name, parameters.topic);
     case 'browser_extract_results':     return browserExtractResults(parameters.variable_name, parameters.count ?? 10);
     case 'browser_wait_for_element':    return browserWaitForElement(parameters.selector, parameters.seconds ?? 10);
@@ -280,6 +283,15 @@ export async function executeStep(step: PlanStep, userId?: string): Promise<Step
     case 'type_text':                   return typeText(parameters.text);
     case 'create_file':                 return createFile(parameters.path, parameters.content ?? '');
     case 'create_folder':               return createFolder(parameters.path);
+    case 'create_excel':
+    case 'excel_write':
+      return createExcelCapability(
+        parameters.path ?? parameters.file_path,
+        parameters.headers ?? parameters.columns,
+        parameters.rows,
+        parameters.sheet_name,
+        parameters.content
+      );
     case 'wait':                        return wait(parameters.seconds ?? 1);
     case 'download_file':               return downloadFileCapability(parameters.url, parameters.destination ?? parameters.path);
     case 'app_find_window':             return appFindWindowStep(parameters.app_name, parameters.seconds);
@@ -301,15 +313,20 @@ export async function executeStep(step: PlanStep, userId?: string): Promise<Step
 async function browserOpen(url: string | undefined): Promise<StepResult> {
   if (!url) throw new Error('url is required');
 
-  url = url.replace(/\{\{([^}]+)\}\}/g, (match, key) => {
-    const val = articleStore[key.trim()];
-    if (val) {
-      console.log(`[browserOpen] Resolved {{${key.trim()}}} → ${val.slice(0, 80)}`);
-      return val;
+  // Strict variable resolution via ExecutionContext
+  try {
+    url = getExecutionContext().resolve(url);
+  } catch (err) {
+    if (err instanceof VariableResolutionError) {
+      throw new Error(`browser_open aborted: missing template variables [${err.missingKeys.join(', ')}] in URL "${url}"`);
     }
-    console.warn(`[browserOpen] Template {{${key.trim()}}} not found in articleStore — keeping as-is`);
-    return match;
-  });
+    throw err;
+  }
+
+  // Hard safety check: never allow literal template curly braces to slip through
+  if (url.includes('{{') || url.includes('}}') || url.includes('%7B%7B')) {
+    throw new Error(`browser_open rejected invalid URL containing unresolved templates: "${url}"`);
+  }
 
 if (url.startsWith('file://')) {
   // Expand ~ to real home directory in file:// URLs
@@ -330,6 +347,9 @@ if (url.startsWith('file://')) {
   await page.goto(url, { waitUntil, timeout: 35_000 });
   await sleep(extraWait);
   await handleBotDetection(page);
+
+  // Content hydration wait for SPAs
+  await waitForContentHydration(page, { minContentLength: 100, timeout: 6000 });
 
   const title = await page.title().catch(() => url!);
   console.log(`[Browser] Loaded: "${title}" — ${url}`);
@@ -404,14 +424,36 @@ async function browserFill(selector: string | undefined, value: string | undefin
 
 // ─── browserClick ─────────────────────────────────────────────────────────────
 
-async function browserClick(selector: string | undefined, userId?: string): Promise<StepResult> {
-  if (!selector) throw new Error('selector is required');
+async function browserClick(selector: string | undefined, elementIndex?: number, userId?: string): Promise<StepResult> {
   const page = await ensurePlaywright();
 
   if (!await isPageAlive(page)) {
     pageInstance = null;
     throw new Error('Page was closed before click');
   }
+
+  // If elementIndex is provided without a selector, click via accessibility index
+  if (!selector && elementIndex !== undefined) {
+    const clicked = await page.evaluate((idx: number) => {
+      const interactive = Array.from(document.querySelectorAll('a[href], button, input, select, textarea, [role="button"], [role="link"], [role="textbox"], [role="checkbox"]'));
+      const target = interactive[idx] as HTMLElement;
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        target.click();
+        return true;
+      }
+      return false;
+    }, elementIndex);
+
+    if (clicked) {
+      await sleep(1500);
+      const title = await page.title().catch(() => '');
+      return { success: true, message: `Clicked element at index ${elementIndex} ("${title}")`, navigated: true };
+    }
+    throw new Error(`Element at index ${elementIndex} not found or not clickable`);
+  }
+
+  if (!selector) throw new Error('selector or element_index is required');
 
   await sleep(200 + Math.random() * 300);
 
@@ -441,12 +483,12 @@ async function browserClick(selector: string | undefined, userId?: string): Prom
   };
 }
 
-// ─── Article Store ────────────────────────────────────────────────────────────
+// ─── Article Store (backed by ExecutionContext) ───────────────────────────────
 
-const articleStore: Record<string, string> = {};
+const articleStore: Record<string, string> = getExecutionContext().getArticleStoreProxy();
 
-export function getArticleStore(): Record<string, string> { return { ...articleStore }; }
-export function clearArticleStore(): void { Object.keys(articleStore).forEach(k => delete articleStore[k]); }
+export function getArticleStore(): Record<string, string> { return { ...getExecutionContext().snapshot() }; }
+export function clearArticleStore(): void { getExecutionContext().clear(); }
 
 // ─── Content Extraction Error ─────────────────────────────────────────────────
 
@@ -569,6 +611,9 @@ async function browserReadPage(
   }
   // ─────────────────────────────────────────────────────────────────────────
 
+  // ── Wait for content hydration before reading ────────────────────────────
+  await waitForContentHydration(page, { minContentLength: 150, timeout: 8000 });
+
   const isBotPage = await page.evaluate(() => {
     const t = document.title.toLowerCase();
     return t.includes('just a moment') || t.includes('access denied') ||
@@ -580,7 +625,8 @@ async function browserReadPage(
     throw new ContentExtractionError('bot_detection', url, `Bot detection active on ${url}`);
   }
 
-  const rawText = await page.evaluate(() => {
+  // ── MSN / News multi-tier content extractor ──────────────────────────────
+  let rawText = await page.evaluate(() => {
     const REMOVE = ['script', 'style', 'nav', 'header', 'footer', 'aside',
                     '[class*="ad"]', '[id*="ad"]', '[class*="cookie"]',
                     '[class*="banner"]', '[class*="popup"]', '[class*="modal"]'];
@@ -592,15 +638,79 @@ async function browserReadPage(
       'article', 'main', '[role="main"]', '.article-body',
       '.post-content', '.entry-content', '.story-body',
       '#article-body', '#main-content', '.content',
+      '[data-testid="article-body"]', '.article-content',
+      '#maincontent', '.article__body', '.story-content',
     ];
     for (const sel of candidates) {
       const el = document.querySelector(sel);
-      if (el && (el.textContent ?? '').trim().length > 300) {
+      if (el && (el.textContent ?? '').trim().length > 200) {
         return (el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 4000);
       }
     }
+
+    // Try finding paragraphs across the document
+    const paragraphs = Array.from(document.querySelectorAll('p'))
+      .map(p => (p.textContent ?? '').trim())
+      .filter(t => t.length > 40);
+    if (paragraphs.length >= 2) {
+      return paragraphs.join('\n\n').slice(0, 4000);
+    }
+
     return (document.body.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 4000);
   }).catch(() => '');
+
+  // Fallback 1: If main frame is empty or too short, check frames / iframes
+  if (!rawText || rawText.length < 100) {
+    try {
+      const frames = page.frames();
+      for (const frame of frames) {
+        if (frame === page.mainFrame()) continue;
+        const frameText = await frame.evaluate(() => {
+          const paras = Array.from(document.querySelectorAll('p, article, [role="main"]'))
+            .map(el => (el.textContent ?? '').trim())
+            .filter(t => t.length > 40);
+          return paras.join(' ').slice(0, 4000);
+        }).catch(() => '');
+        if (frameText && frameText.length > 200) {
+          rawText = frameText;
+          console.log(`[browserReadPage] Extracted ${rawText.length} chars from iframe: ${frame.url().slice(0, 60)}`);
+          break;
+        }
+      }
+    } catch { /* ignore frame errors */ }
+  }
+
+  // Fallback 2: Check meta description / OpenGraph description
+  if (!rawText || rawText.length < 100) {
+    const metaDesc = await page.evaluate(() => {
+      const el = document.querySelector('meta[name="description"]') ||
+                 document.querySelector('meta[property="og:description"]') ||
+                 document.querySelector('meta[name="twitter:description"]');
+      return el ? (el.getAttribute('content') ?? '').trim() : '';
+    }).catch(() => '');
+
+    if (metaDesc && metaDesc.length > 50) {
+      rawText = metaDesc;
+      console.log(`[browserReadPage] Fallback to meta description: ${metaDesc.length} chars`);
+    }
+  }
+
+  // Fallback 3: Raw HTML tag stripping fallback
+  if (!rawText || rawText.length < 100) {
+    try {
+      const html = await page.content().catch(() => '');
+      const stripped = html
+        .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
+        .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (stripped.length > 150) {
+        rawText = stripped.slice(0, 4000);
+        console.log(`[browserReadPage] Fallback to stripped HTML: ${rawText.length} chars`);
+      }
+    } catch { /* ignore */ }
+  }
 
   if (!rawText || rawText.length < 100) {
     throw new ContentExtractionError(
@@ -927,7 +1037,7 @@ async function appVerifyStep(appName: string | undefined, text: string | undefin
 
 async function openApplication(appName: string | undefined): Promise<StepResult> {
   if (!appName) throw new Error('app_name is required');
-  if (process.platform === 'win32') return openApplicationWindows(appName);
+  if (process.platform === 'win32') return openApplicationWindows(appName) as Promise<StepResult>;
   if (process.platform === 'darwin') return openApplicationMac(appName);
   return openApplicationLinux(appName);
 }
@@ -1051,24 +1161,29 @@ async function runShellCommand(command: string | undefined): Promise<StepResult>
     return { success: true, message: `Launched: ${expanded}` };
   }
 
-  // ── Handle "start" commands — must use start "" "path" on Windows ─────────
+  // ── Handle "start" / "open" / "xdg-open" commands on Windows ──────────────
   // Windows "start" treats the first quoted arg as the window title, so paths
   // with spaces (e.g. usernames like "garv thakre") get truncated at the space.
-  // Fix: always inject an empty title "" before the actual path.
-  const isStartCommand = /^\s*start\s+/i.test(expanded);
-  if (isStartCommand && process.platform === 'win32') {
-    // Strip the leading "start" keyword
-    let afterStart = expanded.replace(/^\s*start\s+/i, '').trim();
+  // Also LLMs occasionally emit macOS/Linux "open" or "xdg-open" on Windows.
+  const isStartOrOpen = /^\s*(?:start|open|xdg-open)\s+/i.test(expanded);
+  if (isStartOrOpen && process.platform === 'win32') {
+    // Strip the leading command keyword and any optional empty title ""
+    let afterStart = expanded
+      .replace(/^\s*(?:start|open|xdg-open)\s+/i, '')
+      .replace(/^""\s+/, '')
+      .trim();
 
-    // Expand any remaining ~ that slipped through
-    const homeWin = os.homedir();
-    afterStart = afterStart
-      .replace(/^~[\\/]/, homeWin + '\\')
-      .replace(/\//g, '\\');
-
-    // Strip any existing surrounding quotes so we can re-quote cleanly
+    // Strip existing surrounding quotes before path normalization
     if (afterStart.startsWith('"') && afterStart.endsWith('"')) {
       afterStart = afterStart.slice(1, -1);
+    }
+
+    // Expand any remaining ~ and normalize slashes for Windows (preserve http/https URLs)
+    if (!/^https?:\/\//i.test(afterStart)) {
+      const homeWin = os.homedir();
+      afterStart = afterStart
+        .replace(/^~[\\/]/, homeWin + '\\')
+        .replace(/\//g, '\\');
     }
 
     // Always use: start "" "full\path\to\file"
@@ -1082,25 +1197,56 @@ async function runShellCommand(command: string | undefined): Promise<StepResult>
     return { success: true, message: `Opened: ${afterStart}` };
   }
 
-if (process.platform === 'win32') {
-  try {
-    const visibleScript = buildVisibleCmdScript(expanded);
-    // Escape inner double-quotes so they survive the outer PowerShell "..." wrapper
-    const psCommandArg = visibleScript.replace(/"/g, '\\"');
-    console.log(`[Shell] Typing command visibly in CMD: ${expanded.slice(0, 60)}`);
-    const { stdout, stderr } = await execAsync(
-      `powershell -NoProfile -Command "${psCommandArg}"`,
-      { timeout: 90_000, maxBuffer: 10 * 1024 * 1024 }
-    );
+  if (process.platform === 'win32' && process.env.NEXUS_VISIBLE_CMD === 'true') {
+    try {
+      const visibleScript = buildVisibleCmdScript(expanded);
+      const psCommandArg = visibleScript.replace(/"/g, '\\"');
+      console.log(`[Shell] Typing command visibly in CMD: ${expanded.slice(0, 60)}`);
+      const { stdout, stderr } = await execAsync(
+        `powershell -NoProfile -Command "${psCommandArg}"`,
+        { timeout: 90_000, maxBuffer: 10 * 1024 * 1024 }
+      );
       if (stdout.trim()) console.log(`[Shell] stdout: ${stdout.trim().slice(0, 500)}`);
       if (stderr.trim()) console.warn(`[Shell] stderr: ${stderr.trim().slice(0, 500)}`);
       return { success: true, stdout: stdout.trim().slice(0, 5000) };
     } catch (err: unknown) {
-      console.warn('[Shell] Visible CMD typing failed, falling back to silent exec:', (err as Error).message);
+      console.warn('[Shell] Visible CMD typing failed, falling back to direct exec:', (err as Error).message);
+    }
+  }
+
+  // On Windows, if invoking `python` / `python3` and default python is broken (e.g. stale .venv shim),
+  // resolve a working Python interpreter before executing.
+  if (process.platform === 'win32' && /^\s*(?:python3?)\s+/i.test(expanded)) {
+    let pythonWorks = false;
+    try {
+      await execAsync('python --version', { timeout: 5000 });
+      pythonWorks = true;
+    } catch {
+      pythonWorks = false;
+    }
+    if (!pythonWorks) {
+      const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
+      const candidates = [
+        'py -3',
+        path.join(localAppData, 'Programs', 'Python', 'Python312', 'python.exe'),
+        path.join(localAppData, 'Programs', 'Python', 'Python311', 'python.exe'),
+        path.join(localAppData, 'Programs', 'Python', 'Python310', 'python.exe'),
+        path.join(localAppData, 'Programs', 'Python', 'Python313', 'python.exe'),
+      ];
+      for (const candidate of candidates) {
+        const quoted = candidate.includes(' ') && !candidate.startsWith('py ') ? `"${candidate}"` : candidate;
+        try {
+          await execAsync(`${quoted} --version`, { timeout: 5000 });
+          expanded = expanded.replace(/^\s*(?:python3?)\s+/i, `${quoted} `);
+          console.log(`[Shell] Resolved working Python interpreter: ${quoted}`);
+          break;
+        } catch { /* try next */ }
+      }
     }
   }
 
   try {
+    console.log(`[Shell] Executing: ${expanded.slice(0, 100)}`);
     const { stdout, stderr } = await execAsync(expanded, { timeout: 60_000, maxBuffer: 10 * 1024 * 1024 });
     if (stdout.trim()) console.log(`[Shell] stdout: ${stdout.trim().slice(0, 500)}`);
     if (stderr.trim()) console.warn(`[Shell] stderr: ${stderr.trim().slice(0, 500)}`);
@@ -1120,7 +1266,7 @@ if (process.platform === 'win32') {
       throw new Error(`Command failed (exit ${e.code ?? '?'}):\n${stderrStr.slice(0, 800)}`);
     }
     if (stdoutStr) {
-      return { success: true, stdout: stdoutStr, warning: `Non-zero exit code ${e.code}` };
+      throw new Error(`Command failed (exit ${e.code ?? '?'}):\n${stdoutStr.slice(0, 800)}`);
     }
     throw new Error(`Shell failed: ${e.message.slice(0, 300)}`);
   }
@@ -1132,39 +1278,13 @@ async function createFile(filePath: string | undefined, content: string): Promis
   const p = resolvePath(filePath);
 
   let resolvedContent = content;
-  const templateVars = content.match(/\{\{([^}]+)\}\}/g);
-  if (templateVars) {
-    const store = articleStore;
-    for (const tpl of templateVars) {
-      const key = tpl.slice(2, -2).trim();
-      if (store[key]) {
-        let val = store[key];
- if ((filePath ?? '').endsWith('.py')) {
-        // Escape special characters so injected value is valid inside a
-        // Python single-quoted string literal.
-        //
-        // NOTE: The \n → \\n replacement is INTENTIONAL — do NOT remove it.
-        // On Windows, os.homedir() can contain spaces in the username
-        // (e.g. "C:\Users\garv thakre"). PowerShell's buildVisibleCmdScript
-        // wraps the path in quotes to handle that. If real newlines existed
-        // inside the injected string, Python would see an unterminated string
-        // literal and crash. Escaping to \\n keeps the content on one logical
-        // line in the Python source file. parse_article() in the generated
-        // script then converts \\n back to real newlines before writing to
-        // the Excel cell, so the final cell content is always correct.
-        val = val
-          .replace(/\\/g, '\\\\')
-          .replace(/'/g, "\\'")
-          .replace(/"/g, '\\"')
-          .replace(/\r?\n/g, '\\n')   // intentional — see NOTE above
-          .replace(/\t/g, '\\t');
-      }
-        resolvedContent = resolvedContent.split(tpl).join(val);
-        console.log(`[createFile] Resolved {{${key}}} (${store[key].length} chars)`);
-      } else {
-        console.warn(`[createFile] Template var {{${key}}} not found in articleStore`);
-      }
+  try {
+    resolvedContent = getExecutionContext().resolve(content);
+  } catch (err) {
+    if (err instanceof VariableResolutionError) {
+      throw new Error(`createFile aborted: missing template variables [${err.missingKeys.join(', ')}] in file content for "${filePath}"`);
     }
+    throw err;
   }
 
   await fs.mkdir(path.dirname(p), { recursive: true });
@@ -1179,6 +1299,101 @@ async function createFile(filePath: string | undefined, content: string): Promis
     );
   }
   return { success: true, path: p, message: `Created ${p} (${stat.size}B)` };
+}
+
+async function createExcelCapability(
+  filePath: string | undefined,
+  headers?: string[],
+  rows?: unknown[][],
+  sheetName?: string,
+  content?: string,
+): Promise<StepResult> {
+  const targetPath = filePath || 'Desktop/Results.xlsx';
+  const context = getExecutionContext();
+
+  // Safe template resolver for tabular cells:
+  // If other context data exists, substitute missing optional article/job fields with ''
+  // instead of aborting the whole workbook.
+  const resolveCell = (val: unknown): string => {
+    const str = String(val ?? '');
+    if (!str.includes('{{') && !str.includes('${')) return str;
+    try {
+      return context.resolve(str);
+    } catch (err) {
+      if (err instanceof VariableResolutionError && context.keys().length > 0) {
+        console.warn(`[create_excel] Missing optional template keys [${err.missingKeys.join(', ')}] — using empty string`);
+        return str.replace(/(?:\{\{|\$\{)([^}]+)\}\}/g, (_, k) =>
+          context.has(k) ? context.get(k) : ''
+        );
+      }
+      throw err;
+    }
+  };
+
+  let resolvedHeaders = headers?.map(h => resolveCell(h));
+  let resolvedRows: string[][] | undefined = rows?.map(r =>
+    Array.isArray(r) ? r.map(c => resolveCell(c)) : [resolveCell(r)]
+  );
+
+  // Drop rows where all non-index cells resolved to empty (e.g. skipped article)
+  if (resolvedRows) {
+    resolvedRows = resolvedRows.filter(r => r.some((cell, idx) => idx > 0 && cell.trim().length > 0) || r.length === 1 && r[0].trim().length > 0);
+  }
+
+  // If content is provided, try parsing it as table data or resolve template
+  if (content) {
+    const resolvedContent = resolveCell(content);
+    const parsed = parseTableData(resolvedContent);
+    resolvedHeaders = resolvedHeaders ?? parsed.headers;
+    if (!resolvedRows || resolvedRows.length === 0) {
+      resolvedRows = parsed.rows;
+    }
+  }
+
+  // Auto-populate rows from ExecutionContext if none provided or all empty
+  if (!resolvedRows || resolvedRows.length === 0) {
+    const autoRows: string[][] = [];
+    for (const prefix of ['article', 'job', 'item']) {
+      for (let i = 1; i <= 10; i++) {
+        const titleKey = `${prefix}${i}_title`;
+        const urlKey = `${prefix}${i}_url`;
+        const summaryKey = `${prefix}${i}_summary`;
+        if (context.has(titleKey) || context.has(summaryKey) || context.has(`${prefix}${i}`)) {
+          autoRows.push([
+            String(i),
+            context.has(titleKey) ? context.get(titleKey) : `${prefix} ${i}`,
+            context.has(urlKey) ? context.get(urlKey) : '',
+            context.has(summaryKey) ? context.get(summaryKey) : (context.has(`${prefix}${i}`) ? context.get(`${prefix}${i}`) : ''),
+          ]);
+        }
+      }
+    }
+    if (autoRows.length === 0 && context.has('results_0_title')) {
+      for (let i = 0; i < 10; i++) {
+        if (context.has(`results_${i}_title`)) {
+          autoRows.push([
+            String(i + 1),
+            context.get(`results_${i}_title`),
+            context.has(`results_${i}_url`) ? context.get(`results_${i}_url`) : '',
+            context.has(`results_${i}_desc`) ? context.get(`results_${i}_desc`) : '',
+          ]);
+        }
+      }
+    }
+    if (autoRows.length > 0) {
+      resolvedHeaders = resolvedHeaders ?? ['#', 'Title', 'URL', 'Summary'];
+      resolvedRows = autoRows;
+    }
+  }
+
+  if (!resolvedHeaders || resolvedHeaders.length === 0) {
+    resolvedHeaders = ['#', 'Title', 'URL', 'Summary'];
+  }
+  if (!resolvedRows) {
+    resolvedRows = [];
+  }
+
+  return createExcelFile(targetPath, resolvedHeaders, resolvedRows, sheetName);
 }
 
 async function createFolder(folderPath: string | undefined): Promise<StepResult> {
