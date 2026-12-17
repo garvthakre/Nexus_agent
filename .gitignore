@@ -49,6 +49,7 @@ coverage/
  
 .env
 .env.local
+.env.docker
 .env.development.local
 .env.test.local
 .env.production.local
@@ -70,3 +71,4 @@ jest.config.tsbuildinfo
 tmp/
 temp/
 .cache/
+nexus-logs/executions.jsonl
