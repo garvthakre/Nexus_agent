@@ -78,6 +78,8 @@ const baseCapabilities = [
   'type_text',
   'create_file',
   'create_folder',
+  'create_excel',
+  'excel_write',
   'wait',
   'download_file',
   'app_find_window',
