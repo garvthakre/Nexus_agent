@@ -15,7 +15,7 @@ import { humanDelay, humanTypeIntoPage, buildVisibleCmdScript } from '../utils/h
 import { getProviderKey } from '../ai/providerCredentials';
 import { getExecutionContext, VariableResolutionError } from './executionContext';
 import { waitForContentHydration } from './axTreeGrounding';
-import { createExcelFile, parseTableData } from './excelEngine';
+import { appendExcelRows, createExcelFile, parseTableData, upsertExcelRows } from './excelEngine';
 
 const execAsync = promisify(exec);
 
@@ -284,13 +284,16 @@ export async function executeStep(step: PlanStep, userId?: string): Promise<Step
     case 'create_file':                 return createFile(parameters.path, parameters.content ?? '');
     case 'create_folder':               return createFolder(parameters.path);
     case 'create_excel':
-    case 'excel_write':
-      return createExcelCapability(
+    case 'append_excel_rows':
+    case 'upsert_excel_rows':
+      return excelCapability(
+        capability,
         parameters.path ?? parameters.file_path,
         parameters.headers ?? parameters.columns,
         parameters.rows,
         parameters.sheet_name,
-        parameters.content
+        parameters.content,
+        parameters.unique_key_column,
       );
     case 'wait':                        return wait(parameters.seconds ?? 1);
     case 'download_file':               return downloadFileCapability(parameters.url, parameters.destination ?? parameters.path);
@@ -1301,12 +1304,14 @@ async function createFile(filePath: string | undefined, content: string): Promis
   return { success: true, path: p, message: `Created ${p} (${stat.size}B)` };
 }
 
-async function createExcelCapability(
+async function excelCapability(
+  operation: 'create_excel' | 'append_excel_rows' | 'upsert_excel_rows',
   filePath: string | undefined,
   headers?: string[],
   rows?: unknown[][],
   sheetName?: string,
   content?: string,
+  uniqueKeyColumn?: string,
 ): Promise<StepResult> {
   const targetPath = filePath || 'Desktop/Results.xlsx';
   const context = getExecutionContext();
@@ -1393,6 +1398,8 @@ async function createExcelCapability(
     resolvedRows = [];
   }
 
+  if (operation === 'append_excel_rows') return appendExcelRows(targetPath, resolvedHeaders, resolvedRows, sheetName);
+  if (operation === 'upsert_excel_rows') return upsertExcelRows(targetPath, resolvedHeaders, resolvedRows, uniqueKeyColumn ?? 'URL', sheetName);
   return createExcelFile(targetPath, resolvedHeaders, resolvedRows, sheetName);
 }
 
