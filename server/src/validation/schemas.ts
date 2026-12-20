@@ -2,6 +2,12 @@ import { z } from 'zod';
 
 export const promptSchema = z.object({
   prompt: z.string().trim().min(1).max(10000),
+  source: z.enum(['text', 'voice']).default('text'),
+  autoExecute: z.boolean().default(false),
+});
+
+export const conversationMessageSchema = promptSchema.extend({
+  prompt: z.string().trim().min(1).max(10000),
 });
 
 export const sessionIdSchema = z.object({
