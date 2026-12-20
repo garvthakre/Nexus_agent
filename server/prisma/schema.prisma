@@ -14,6 +14,7 @@ model User {
   createdAt   DateTime     @default(now())
   apiKeys     UserApiKey[]
   sessions    Session[]
+  conversations Conversation[]
   traces      Trace[]
   webhooks    UserWebhook[]
 }
@@ -38,12 +39,55 @@ model Session {
   status       String
   currentStep  Int        @default(0)
   stopped      Boolean    @default(false)
+  conversationId String?
   createdAt    DateTime   @default(now())
   updatedAt    DateTime   @updatedAt
   user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
   stepLogs     StepLog[]
+  conversation Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
 
   @@index([userId, createdAt])
+  @@index([conversationId, createdAt])
+}
+
+model Conversation {
+  id        String        @id @default(uuid())
+  userId    String
+  title     String?
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+  user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages  ChatMessage[]
+  artifacts Artifact[]
+  sessions  Session[]
+
+  @@index([userId, updatedAt])
+}
+
+model ChatMessage {
+  id             String       @id @default(uuid())
+  conversationId String
+  role           String
+  content        String
+  metadata       Json?
+  createdAt      DateTime     @default(now())
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+}
+
+model Artifact {
+  id             String       @id @default(uuid())
+  conversationId String
+  type           String
+  name           String
+  path           String
+  metadata       Json
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, type, updatedAt])
 }
 
 model StepLog {
