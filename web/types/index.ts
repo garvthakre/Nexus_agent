@@ -30,6 +30,7 @@ export type Capability =
   | 'browser_wait_for_element'      // Week 2: waits for selector to appear
   | 'browser_get_page_state'        // Week 3: checks for bot/404/error pages
   | 'browser_screenshot_analyze'    // Week 3: Gemini vision fallback for hard UIs
+  | 'browser_screenshot'
 
   // App automation
   | 'open_application'
@@ -48,10 +49,15 @@ export type Capability =
   // Files
   | 'create_file'
   | 'create_folder'
+  | 'create_excel'
+  | 'excel_write'
   | 'download_file'
 
   // Utility
-  | 'wait';
+  | 'wait'
+  | 'whatsapp_send'
+  | 'whatsapp_get_chats'
+  | 'whatsapp_call';
 
 
 // ─── Step Parameters ──────────────────────────────────────────────────────────
@@ -62,6 +68,7 @@ export interface StepParameters {
 
   // browser_click / browser_fill / browser_wait_for_element
   selector?: string;
+  element_index?: number;
   value?: string;
   seconds?: number;
 
@@ -79,16 +86,29 @@ export interface StepParameters {
   element_name?: string;
   text?: string;
 
-  // create_file / create_folder / download_file
+  // create_file / create_folder / create_excel / download_file
   path?: string;
+  file_path?: string;
   destination?: string;
   content?: string;
+
+  // create_excel / excel_write
+  headers?: string[];
+  columns?: string[];
+  rows?: string[][];
+  sheet_name?: string;
 
   // run_shell_command
   command?: string;
 
   // set_wallpaper
   query?: string;
+
+  // whatsapp
+  contact?: string;
+  message?: string;
+  limit?: number;
+  call_type?: 'voice' | 'video';
 }
 
 
@@ -148,6 +168,8 @@ export interface ReviewResult {
   risky_steps: number[];
   recommendation: string;
 }
+
+export type CommandSource = 'text' | 'voice'
 
 export interface ExecutionSummary {
   total: number;
