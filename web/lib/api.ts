@@ -1,4 +1,4 @@
-import { Plan, ReviewResult, ExecutionState } from '@/types'
+import { CommandSource, Plan, ReviewResult, ExecutionState } from '@/types'
 import type { TraceRecord, UserWebhookConfig } from '@/types'
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001'
@@ -17,7 +17,14 @@ async function fetchAPI<T>(path: string, options: RequestInit = {}): Promise<T> 
 
 export interface PlanResponse {
   sessionId: string
+  conversationId: string
   plan: Plan
+  executionStarted?: boolean
+}
+
+export interface PlanRequestOptions {
+  source?: CommandSource
+  autoExecute?: boolean
 }
 
 export interface ExecuteResponse {
@@ -27,6 +34,44 @@ export interface ExecuteResponse {
 
 export interface StopResponse {
   status: string
+}
+
+export interface ConversationSummary {
+  id: string
+  title: string | null
+  createdAt: string
+  updatedAt: string
+  _count: {
+    messages: number
+    artifacts: number
+  }
+}
+
+export interface ConversationResponse {
+  conversation: {
+    id: string
+    title?: string | null
+    messages: ConversationMessage[]
+    artifacts: ConversationArtifact[]
+    sessions: Array<{ id: string; plan: Plan; status: string; createdAt: string }>
+  }
+}
+
+export interface ConversationMessage {
+  id: string
+  role: 'user' | 'assistant' | 'system'
+  content: string
+  metadata?: Record<string, unknown> | null
+  createdAt: string
+}
+
+export interface ConversationArtifact {
+  id: string
+  type: string
+  name: string
+  path: string
+  metadata: Record<string, unknown>
+  updatedAt: string
 }
 
 export interface HealthResponse {
@@ -50,11 +95,34 @@ export const api = {
   health: () =>
     fetchAPI<HealthResponse>('/api/health'),
 
-  plan: (prompt: string) =>
+  plan: (prompt: string, options: PlanRequestOptions = {}) =>
     fetchAPI<PlanResponse>('/api/plan', {
       method: 'POST',
-      body: JSON.stringify({ prompt }),
+      body: JSON.stringify({
+        prompt,
+        source: options.source ?? 'text',
+        autoExecute: options.autoExecute ?? false,
+      }),
     }),
+
+  sendConversationMessage: (conversationId: string, prompt: string, options: PlanRequestOptions = {}) =>
+    fetchAPI<PlanResponse>(`/api/conversations/${conversationId}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({
+        prompt,
+        source: options.source ?? 'text',
+        autoExecute: options.autoExecute ?? false,
+      }),
+    }),
+
+  listConversations: async () =>
+    (await fetchAPI<{ conversations: ConversationSummary[] }>('/api/conversations')).conversations,
+
+  getConversation: (conversationId: string) =>
+    fetchAPI<ConversationResponse>(`/api/conversations/${conversationId}`),
+
+  deleteConversation: (conversationId: string) =>
+    fetchAPI<void>(`/api/conversations/${conversationId}`, { method: 'DELETE' }),
 
   review: (plan: Plan) =>
     fetchAPI<ReviewResult>('/api/review', {
