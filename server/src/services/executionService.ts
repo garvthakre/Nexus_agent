@@ -18,6 +18,7 @@ import { dispatchWebhook } from './webhookService';
 import { getExecutionContext, resetExecutionContext, VariableResolutionError } from '../executor/executionContext';
 import { LoopBreaker } from '../executor/loopBreaker';
 import { reactExecutionLoop } from '../executor/reactLoop';
+import { addMessage, upsertBrowserArtifact, upsertFileArtifact, upsertSpreadsheetArtifact } from './conversationService';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -57,6 +58,9 @@ export async function executeAllSteps(sessionId: string, session: Session): Prom
 
   let results: StepExecutionResult[] = [];
   let totalFailed = 0;
+
+  // Notify clients immediately (for both ReAct and sequential execution modes)
+  broadcast({ type: 'execution_start', sessionId, totalSteps: plan.steps.length });
 
   // Check if ReAct execution mode is enabled (default: true)
   const useReAct = process.env.NEXUS_REACT_LOOP !== 'false';
@@ -287,18 +291,6 @@ export async function executeAllSteps(sessionId: string, session: Session): Prom
     session.status = totalFailed === results.length ? 'failed' : 'completed';
     await saveSession(session);
 
-    broadcast({
-      type: 'execution_complete',
-      sessionId,
-      results,
-      summary: {
-        total:    plan.steps.length,
-        success:  successCount,
-        failed:   totalFailed,
-        duration: totalDuration,
-      },
-    });
-
     await logExecution({
       timestamp:      new Date().toISOString(),
       sessionId,
@@ -324,8 +316,53 @@ export async function executeAllSteps(sessionId: string, session: Session): Prom
       durationMs: totalDuration,
     });
     await appendMemory(intent, summary, overallSuccess, plan.steps.length);
+    if (session.conversationId) {
+      for (const result of results) {
+        if (!result.success || !result.result?.path) continue;
+        const step = plan.steps.find(candidate => candidate.step_number === result.stepNumber);
+        const cap = step?.capability;
+        if (cap && ['create_excel', 'append_excel_rows', 'upsert_excel_rows'].includes(cap)) {
+          await upsertSpreadsheetArtifact(session.conversationId, {
+            path: String(result.result.path),
+            sheetName: step.parameters.sheet_name,
+            headers: step.parameters.headers ?? step.parameters.columns,
+            uniqueKeyColumn: step.parameters.unique_key_column,
+            operation: cap === 'create_excel' ? 'created' : cap === 'append_excel_rows' ? 'appended' : 'upserted',
+          });
+        } else {
+          const fileType = cap === 'browser_screenshot' ? 'screenshot' : 'file';
+          await upsertFileArtifact(session.conversationId, {
+            type: fileType,
+            path: String(result.result.path),
+            metadata: { capability: cap ?? 'unknown', message: result.result.message },
+          });
+        }
+      }
+      const livePage = getLivePage();
+      if (livePage) {
+        await upsertBrowserArtifact(session.conversationId, {
+          url: livePage.url(),
+          title: await livePage.title().catch(() => ''),
+        });
+      }
+      await addMessage(
+        session.conversationId,
+        'assistant',
+        `Execution ${session.status}: ${successCount}/${plan.steps.length} steps succeeded.`,
+        { kind: 'execution', sessionId, status: session.status, summary: { total: plan.steps.length, success: successCount, failed: totalFailed, duration: totalDuration }, results },
+      );
+    }
+    broadcast({
+      type: 'execution_complete',
+      sessionId,
+      results,
+      summary: { total: plan.steps.length, success: successCount, failed: totalFailed, duration: totalDuration },
+    });
   } else {
     session.status = 'stopped';
     await saveSession(session);
+    if (session.conversationId) {
+      await addMessage(session.conversationId, 'assistant', 'Execution stopped by user.', { kind: 'execution', sessionId, status: 'stopped' });
+    }
   }
 }
