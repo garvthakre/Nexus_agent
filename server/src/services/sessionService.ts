@@ -1,7 +1,7 @@
 import { prisma } from '../db/prisma';
 import { Plan, Session } from '../types';
 
-function toSession(record: { id: string; userId: string; plan: unknown; status: string; currentStep: number; stopped: boolean }): Session {
+function toSession(record: { id: string; userId: string; plan: unknown; status: string; currentStep: number; stopped: boolean; conversationId: string | null }): Session {
   return {
     sessionId: record.id,
     userId: record.userId,
@@ -9,12 +9,13 @@ function toSession(record: { id: string; userId: string; plan: unknown; status: 
     status: record.status,
     currentStep: record.currentStep,
     stopped: record.stopped,
+    conversationId: record.conversationId ?? undefined,
   };
 }
 
-export async function createSession(userId: string, plan: Plan): Promise<{ sessionId: string; session: Session }> {
+export async function createSession(userId: string, plan: Plan, conversationId?: string): Promise<{ sessionId: string; session: Session }> {
   const record = await prisma.session.create({
-    data: { userId, plan: plan as object, status: 'planned' },
+    data: { userId, plan: plan as object, status: 'planned', conversationId },
   });
   const session = toSession(record);
   return { sessionId: record.id, session };
