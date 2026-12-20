@@ -47,7 +47,8 @@ export type Capability =
   | 'create_file'
   | 'create_folder'
   | 'create_excel'
-  | 'excel_write'
+  | 'append_excel_rows'
+  | 'upsert_excel_rows'
   | 'download_file'
 
   // Utility
@@ -88,11 +89,12 @@ export interface StepParameters {
   destination?: string;
   content?: string;
 
-  // create_excel / excel_write
+  // create_excel / append_excel_rows / upsert_excel_rows
   headers?: string[];
   columns?: string[];
   rows?: string[][];
   sheet_name?: string;
+  unique_key_column?: string;
 
   // run_shell_command
   command?: string;
@@ -158,6 +160,7 @@ export interface Session {
   status: string;
   currentStep: number;
   stopped: boolean;
+  conversationId?: string;
 }
 
 
@@ -287,7 +290,11 @@ export interface ToolDefinition<TParams = Record<string, unknown>> {
 
 export interface PlanRequest {
   prompt: string;
+  source?: CommandSource;
+  autoExecute?: boolean;
 }
+
+export type CommandSource = 'text' | 'voice';
 
 export interface ExecuteRequest {
   sessionId: string;
