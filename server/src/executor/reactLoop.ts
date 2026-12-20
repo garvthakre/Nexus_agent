@@ -273,7 +273,7 @@ function resolveStepParams(step: PlanStep, context: ExecutionContext): PlanStep 
     parameters: { ...step.parameters },
   };
 
-  const isExcelStep = step.capability === 'create_excel' || step.capability === 'excel_write';
+  const isExcelStep = step.capability === 'create_excel' || step.capability === 'append_excel_rows' || step.capability === 'upsert_excel_rows';
 
   // Resolve all parameters (strings, arrays, nested objects) through execution context.
   // For Excel steps with partial collected data, let createExcelCapability handle per-cell fallback.
@@ -530,7 +530,7 @@ export async function reactExecutionLoop(
         // don't immediately crash the whole loop. Check if remaining steps include a report/excel generation step.
         const remainingPlanned = plan.steps.slice(planIndex);
         const hasFinishingStep = remainingPlanned.some(s =>
-          s.capability === 'create_excel' ||
+          ['create_excel', 'append_excel_rows', 'upsert_excel_rows'].includes(s.capability) ||
           s.capability === 'create_file' ||
           s.capability === 'run_shell_command'
         );
@@ -541,7 +541,7 @@ export async function reactExecutionLoop(
           // Skip intermediate browser steps to jump directly to file creation / excel step
           const nextFinishingIndex = plan.steps.findIndex((s, idx) =>
             idx >= planIndex && (
-              s.capability === 'create_excel' ||
+              ['create_excel', 'append_excel_rows', 'upsert_excel_rows'].includes(s.capability) ||
               s.capability === 'create_file' ||
               s.capability === 'run_shell_command'
             )
