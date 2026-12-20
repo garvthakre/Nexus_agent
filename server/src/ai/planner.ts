@@ -308,6 +308,8 @@ run_shell_command      { command }
 create_file            { path, content }
 create_folder          { path }
 create_excel           { path, headers?, rows?, sheet_name?, content? }
+append_excel_rows      { path, headers, rows, sheet_name? }
+upsert_excel_rows      { path, headers, rows, sheet_name?, unique_key_column }
 whatsapp_send        { contact, message }
 whatsapp_get_chats   { limit? }
 
@@ -315,6 +317,7 @@ whatsapp_get_chats   { limit? }
   - "content" MUST be the COMPLETE, WORKING file content — never empty, never a placeholder
   - Write the FULL code/text — every import, every function, the entire file
   - NEVER use create_file for .xlsx — use create_excel capability directly instead
+  - Use append_excel_rows only when adding every row is intended. Use upsert_excel_rows for recurring datasets and set unique_key_column to URL when available.
 download_file          { url, destination }
 open_application       { app_name }
 wait                   { seconds }
@@ -775,6 +778,20 @@ function validatePlanObject(plan: Plan): Plan {
     throw new Error('Plan must have a summary string');
   }
 
+  // Some providers occasionally append an incomplete final JSON step after an
+  // otherwise valid plan. It is safe to discard only a trailing run of such
+  // steps; incomplete steps in the middle still fail validation below.
+  const firstIncompleteStep = plan.steps.findIndex(step =>
+    !step || typeof step !== 'object' || !step.capability || typeof step.description !== 'string'
+  );
+  if (firstIncompleteStep >= 0 && plan.steps.slice(firstIncompleteStep).every(step =>
+    !step || typeof step !== 'object' || !step.capability || typeof step.description !== 'string'
+  )) {
+    console.warn(`[Planner] Discarding ${plan.steps.length - firstIncompleteStep} incomplete trailing step(s)`);
+    plan.steps = plan.steps.slice(0, firstIncompleteStep);
+  }
+  if (plan.steps.length === 0) throw new Error('Plan contains no executable steps');
+
   plan.steps.forEach((step, i) => {
     if (!step.capability) throw new Error(`Step ${i + 1} is missing capability`);
     if (!VALID_CAPABILITIES.includes(step.capability)) {
@@ -965,7 +982,12 @@ async function callProvider(provider: string, userPrompt: string, systemPrompt: 
 
 // ─── Main Export ──────────────────────────────────────────────────────────────
 
-export async function planTask(userPrompt: string, userId?: string): Promise<Plan> {
+export type ConversationPlanningContext = {
+  messages: Array<{ role: string; content: string }>;
+  artifacts: Array<{ type: string; name: string; path: string; metadata: Record<string, unknown> }>;
+};
+
+export async function planTask(userPrompt: string, userId?: string, conversationContext?: ConversationPlanningContext): Promise<Plan> {
   const provider = (process.env.AI_PROVIDER ?? 'groq').toLowerCase();
 
   // Truncate user prompt if too long (especially replan prompts)
@@ -975,14 +997,23 @@ export async function planTask(userPrompt: string, userId?: string): Promise<Pla
     truncatedPrompt = truncatedPrompt.slice(0, MAX_USER_PROMPT_CHARS) + '\n\n[...truncated — focus on the core request above]';
   }
 
+  const contextBlock = conversationContext ? [
+    'CONTINUATION CONTEXT:',
+    ...conversationContext.messages.slice(0, -1).map(message => `${message.role.toUpperCase()}: ${message.content.slice(0, 600)}`),
+    'ACTIVE ARTIFACTS:',
+    ...conversationContext.artifacts.map(artifact => `- ${artifact.type}: ${artifact.name}; path=${artifact.path}; metadata=${JSON.stringify(artifact.metadata)}`),
+    'For references such as "same sheet" or "update it", use the matching active artifact. Use upsert_excel_rows for recurring research when a URL column exists. Do not create a new workbook when a compatible artifact is explicitly referenced.',
+    'If a browser_state artifact is present and the user continues the same research, treat its URL as the current browser page. Do not add a redundant browser_open step unless navigation is needed.',
+  ].join('\n') : '';
+  const plannerPrompt = contextBlock ? `${contextBlock}\n\nCURRENT USER REQUEST:\n${truncatedPrompt}` : truncatedPrompt;
   console.log(`[Planner] "${truncatedPrompt.substring(0, 80)}" — provider: ${provider}`);
 
   let raw: string;
 
   try {
-    const systemPrompt = await buildSystemPrompt(truncatedPrompt);
-    console.log(`[Planner] Total request size: system=${systemPrompt.length} + user=${truncatedPrompt.length} = ${systemPrompt.length + truncatedPrompt.length} chars`);
-    raw = await callProvider(provider, truncatedPrompt, systemPrompt, userId);
+    const systemPrompt = await buildSystemPrompt(plannerPrompt);
+    console.log(`[Planner] Total request size: system=${systemPrompt.length} + user=${plannerPrompt.length} chars`);
+    raw = await callProvider(provider, plannerPrompt, systemPrompt, userId);
   } catch (err) {
     // On 413, retry with a minimal system prompt
     if (is413(err)) {
@@ -990,9 +1021,7 @@ export async function planTask(userPrompt: string, userId?: string): Promise<Pla
       try {
         const minimalPrompt = buildMinimalSystemPrompt();
         // Also further truncate the user prompt for the retry
-        const shortUserPrompt = truncatedPrompt.length > 2000
-          ? truncatedPrompt.slice(0, 2000) + '\n\n[...truncated]'
-          : truncatedPrompt;
+        const shortUserPrompt = plannerPrompt.length > 2000 ? plannerPrompt.slice(0, 2000) + '\n\n[...truncated]' : plannerPrompt;
         console.log(`[Planner] Retry sizes: system=${minimalPrompt.length} + user=${shortUserPrompt.length} chars`);
         raw = await callProvider(provider, shortUserPrompt, minimalPrompt, userId);
       } catch (retryErr) {
