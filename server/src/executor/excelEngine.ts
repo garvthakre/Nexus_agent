@@ -14,11 +14,12 @@ import * as path from 'path';
 import * as os from 'os';
 import * as zlib from 'zlib';
 import { exec } from 'child_process';
+import ExcelJS from 'exceljs';
 import { StepResult } from '../types';
 
 // ─── Path Resolution ──────────────────────────────────────────────────────────
 
-function resolvePath(filePath: string): string {
+export function resolveExcelPath(filePath: string): string {
   const home = os.homedir();
   filePath = filePath
     .replace(/^~[/\\]/, home + path.sep)
@@ -439,7 +440,7 @@ export async function createExcelFile(
   rows: string[][],
   sheetName?: string,
 ): Promise<StepResult> {
-  let resolved = resolvePath(filePath);
+  let resolved = resolveExcelPath(filePath);
   const ext = path.extname(resolved).toLowerCase();
 
   await fs.mkdir(path.dirname(resolved), { recursive: true });
@@ -483,4 +484,67 @@ export async function createExcelFile(
     path: resolved,
     message: `Created ${format} file: ${resolved} (${headers.length} columns × ${rows.length} rows)`,
   };
+}
+
+function normalizedHeader(value: string): string {
+  return value.trim().toLocaleLowerCase();
+}
+
+async function loadExistingSheet(filePath: string, sheetName: string | undefined, headers: string[]) {
+  const resolved = resolveExcelPath(filePath);
+  if (path.extname(resolved).toLowerCase() !== '.xlsx') throw new Error('Spreadsheet updates currently support .xlsx files only');
+  await fs.access(resolved);
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.readFile(resolved);
+  const worksheet = sheetName ? workbook.getWorksheet(sheetName) : workbook.worksheets[0];
+  if (!worksheet) throw new Error(`Sheet "${sheetName ?? '(first sheet)'}" was not found`);
+  const actual = (worksheet.getRow(1).values as unknown[]).slice(1).map(value => String(value ?? '').trim());
+  if (actual.length !== headers.length || actual.some((header, i) => normalizedHeader(header) !== normalizedHeader(headers[i] ?? ''))) {
+    throw new Error(`Workbook headers do not match. Found [${actual.join(', ')}]; expected [${headers.join(', ')}]`);
+  }
+  return { workbook, worksheet, resolved };
+}
+
+async function saveWorkbook(workbook: ExcelJS.Workbook, resolved: string): Promise<void> {
+  const temporary = `${resolved}.nexus-tmp`;
+  await workbook.xlsx.writeFile(temporary);
+  await fs.rename(temporary, resolved);
+}
+
+export async function appendExcelRows(filePath: string, headers: string[], rows: string[][], sheetName?: string): Promise<StepResult> {
+  const { workbook, worksheet, resolved } = await loadExistingSheet(filePath, sheetName, headers);
+  rows.forEach(row => worksheet.addRow(headers.map((_, i) => row[i] ?? '')));
+  await saveWorkbook(workbook, resolved);
+  return { success: true, path: resolved, message: `Appended ${rows.length} row(s) to ${worksheet.name}`, rowsAppended: rows.length };
+}
+
+export async function upsertExcelRows(filePath: string, headers: string[], rows: string[][], uniqueKeyColumn: string, sheetName?: string): Promise<StepResult> {
+  const { workbook, worksheet, resolved } = await loadExistingSheet(filePath, sheetName, headers);
+  const keyIndex = headers.findIndex(header => normalizedHeader(header) === normalizedHeader(uniqueKeyColumn));
+  if (keyIndex < 0) throw new Error(`Unique key column "${uniqueKeyColumn}" is not in the provided headers`);
+  const rowByKey = new Map<string, number>();
+  for (let rowNo = 2; rowNo <= worksheet.rowCount; rowNo += 1) {
+    const key = String(worksheet.getRow(rowNo).getCell(keyIndex + 1).value ?? '').trim();
+    if (key) rowByKey.set(key, rowNo);
+  }
+  let inserted = 0;
+  let updated = 0;
+  for (const row of rows) {
+    const values = headers.map((_, i) => row[i] ?? '');
+    const key = String(values[keyIndex] ?? '').trim();
+    if (!key) throw new Error(`Cannot upsert a row without a value in "${uniqueKeyColumn}"`);
+    const rowNo = rowByKey.get(key);
+    if (rowNo) {
+      const target = worksheet.getRow(rowNo);
+      values.forEach((value, i) => { target.getCell(i + 1).value = value; });
+      target.commit();
+      updated += 1;
+    } else {
+      worksheet.addRow(values);
+      rowByKey.set(key, worksheet.rowCount);
+      inserted += 1;
+    }
+  }
+  await saveWorkbook(workbook, resolved);
+  return { success: true, path: resolved, message: `Updated ${worksheet.name}: ${inserted} inserted, ${updated} updated`, rowsInserted: inserted, rowsUpdated: updated };
 }
