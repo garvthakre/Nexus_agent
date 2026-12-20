@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import { getSession, saveSession } from '../services/sessionService'
-import { executeAllSteps } from '../services/executionService'
+import { startExecution } from '../services/executionStarter'
 import { broadcast } from '../services/websocketService'
 import { ExecuteRequest, StopRequest } from '../types'
 import { requireAuth } from '../middleware/auth'
@@ -22,13 +22,8 @@ executionRoutes.post('/api/execute', requireAuth, async (req, res) => {
       return
     }
 
-    session.status = 'executing'
-    session.stopped = false
-
-    await saveSession(session)
-    broadcast({ type: 'execution_start', sessionId: parsed.data.sessionId, totalSteps: session.plan.steps.length })
+    await startExecution(parsed.data.sessionId, session)
     res.json({ status: 'executing', message: 'Execution started' })
-    void executeAllSteps(parsed.data.sessionId, session)
   } catch (err: unknown) {
     res.status(500).json({ error: (err as Error).message })
   }
